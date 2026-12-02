@@ -55,9 +55,11 @@ Web Media Inspector is designed to make that process feel quick and direct.
 
 - transcribe the current **A/B loop** into a **piano-roll note view**
 - hover notes to see **pitch names** clearly
+- optionally choose a **key center** to show chromatic scale degrees instead of note names
 - preview pitches by pressing / dragging in the piano-roll area
 - horizontal scrolling for longer windows
 - playback cursor that **automatically follows** inside the transcription panel
+- seek while paused by clicking or dragging empty space, the time ruler, or the playhead in the transcription panel
 - custom horizontal scrollbar for easier navigation
 
 ### Pitch range modes

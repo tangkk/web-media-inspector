@@ -59,6 +59,7 @@ const transcribeMeta = document.getElementById('transcribeMeta');
 const transcribeWarning = document.getElementById('transcribeWarning');
 const transcribeInputModeSelect = document.getElementById('transcribeInputMode');
 const transcribeViewModeSelect = document.getElementById('transcribeViewMode');
+const transcribeKeyCenterSelect = document.getElementById('transcribeKeyCenter');
 const transcribeScrollBar = document.getElementById('transcribeScrollBar');
 const transcribeHoverLabel = document.getElementById('transcribeHoverLabel');
 const recordBtn = document.getElementById('recordBtn');
@@ -192,6 +193,7 @@ let transcribeResult = null;
 let transcribeHoverNoteIndex = -1;
 let transcribePitchPreviewNodes = [];
 let activeTranscribePointerId = null;
+let transcribeSeekPointerId = null;
 let transcribeNotePlayback = {
   active: false,
   loop: true,
@@ -207,6 +209,7 @@ let transcribeView = {
   mode: 'focus',
 };
 let transcribeInputMode = 'full';
+let transcribeKeyCenter = null;
 let transcribeState = {
   status: 'idle',
   message: 'Set an A-B loop first.',
@@ -309,7 +312,14 @@ function capturePlaybackState() {
     loop: { ...loopState },
     speed: playbackRate,
     zoom: zoomLevel,
+    keyCenter: transcribeKeyCenter,
   };
+}
+
+function normalizeKeyCenter(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const pitchClass = Number(value);
+  return Number.isInteger(pitchClass) && pitchClass >= 0 && pitchClass < 12 ? pitchClass : null;
 }
 
 function savedPlaylistPlaybackState(entry, legacyActiveState = null) {
@@ -319,6 +329,7 @@ function savedPlaylistPlaybackState(entry, legacyActiveState = null) {
     loop: source.loop || { enabledA: false, enabledB: false, start: 0, end: 0 },
     speed: Number(source.speed) || 1,
     zoom: Number(source.zoom) || 1,
+    keyCenter: normalizeKeyCenter(source.keyCenter),
   };
 }
 
@@ -443,6 +454,8 @@ function matchesSavedFile(file, entry) {
 
 function applyPlaybackState(saved) {
   updatePlaybackRate(Number(saved.speed) || 1);
+  transcribeKeyCenter = normalizeKeyCenter(saved.keyCenter);
+  if (transcribeKeyCenterSelect) transcribeKeyCenterSelect.value = transcribeKeyCenter == null ? '' : String(transcribeKeyCenter);
   zoomLevel = Math.max(1, Math.min(24, Number(saved.zoom) || 1));
   zoomSlider.value = String(zoomLevel);
   updateZoomLabel();
@@ -1013,6 +1026,13 @@ function formatNoteName(midi) {
   return `${note}${octave}`;
 }
 
+function formatTranscribePitchLabel(midi) {
+  if (transcribeKeyCenter == null) return formatNoteName(midi);
+  const degrees = ['1', '♭2', '2', '♭3', '3', '4', '♯4', '5', '♭6', '6', '♭7', '7'];
+  const interval = ((midi - transcribeKeyCenter) % 12 + 12) % 12;
+  return degrees[interval];
+}
+
 function getLoopSpanSeconds() {
   return isLoopActive() ? Math.max(0, loopState.end - loopState.start) : 0;
 }
@@ -1239,6 +1259,45 @@ function getTranscribeCursorSeconds() {
   return Math.max(0, Math.min(transcribeResult.duration, relative));
 }
 
+function getTranscribeSeekPosition(event) {
+  if (!transcribeResult || processingState.active || !video.paused || shortLoopPlayback.active || transcribeNotePlayback.active) return null;
+  const rect = transcribeCanvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  const scaleX = transcribeCanvas.width / rect.width;
+  const scaleY = transcribeCanvas.height / rect.height;
+  const x = (event.clientX - rect.left) * scaleX;
+  const y = (event.clientY - rect.top) * scaleY;
+  const { width, height, padLeft, padRight, padTop, padBottom, innerWidth } = getTranscriptionMetrics();
+  return {
+    x,
+    inPlot: x >= padLeft && x <= width - padRight && y >= padTop && y <= height,
+    onRuler: y >= height - padBottom,
+    ratio: Math.max(0, Math.min(1, (x - padLeft) / innerWidth)),
+    hitRadius: 10 * scaleX,
+  };
+}
+
+function isTranscribePlayheadHit(position) {
+  if (!position?.inPlot) return false;
+  const cursorSeconds = getTranscribeCursorSeconds();
+  if (cursorSeconds == null) return false;
+  const { padLeft, innerWidth } = getTranscriptionMetrics();
+  const duration = Math.max(0.001, transcribeResult.duration);
+  const cursorX = padLeft + (cursorSeconds / duration) * innerWidth;
+  return Math.abs(position.x - cursorX) <= position.hitRadius;
+}
+
+function seekTranscriptionAtEvent(event) {
+  const position = getTranscribeSeekPosition(event);
+  if (!position) return;
+  const duration = video.duration || decodedAudioBuffer?.duration || 0;
+  const target = transcribeResult.startedAt + position.ratio * transcribeResult.duration;
+  video.currentTime = Math.max(0, Math.min(target, duration));
+  updateTimeline(true);
+  drawTranscriptionRoll();
+  scheduleSessionSave();
+}
+
 function scrollTranscribeViewportToCursor(cursorCssX, marginRatio = 0.18) {
   if (!transcribeViewport) return;
   const viewportWidth = transcribeViewport.clientWidth;
@@ -1263,7 +1322,7 @@ function scrollTranscribeViewportToCursor(cursorCssX, marginRatio = 0.18) {
 
 function keepTranscribeCursorInView() {
   if (!transcribeResult || !transcribeViewport) return;
-  if (activeTranscribePointerId != null) return;
+  if (activeTranscribePointerId != null || transcribeSeekPointerId != null) return;
 
   const cursorSeconds = getTranscribeCursorSeconds();
   if (cursorSeconds == null) return;
@@ -1469,7 +1528,7 @@ function updateTranscribeHoverLabel(note, noteRect) {
   const dpr = window.devicePixelRatio || 1;
   const noteCenterX = noteRect.x + noteRect.width / 2;
   const noteTopY = noteRect.y;
-  transcribeHoverLabel.textContent = formatNoteName(note.pitchMidi);
+  transcribeHoverLabel.textContent = formatTranscribePitchLabel(note.pitchMidi);
   transcribeHoverLabel.style.left = `${noteCenterX / dpr}px`;
   transcribeHoverLabel.style.top = `${noteTopY / dpr}px`;
   transcribeHoverLabel.hidden = false;
@@ -1568,7 +1627,7 @@ function drawTranscriptionRoll() {
     transcribeCtx.font = `${Math.max(9, Math.min(12, rowHeight * 0.58))}px Inter, sans-serif`;
     transcribeCtx.textAlign = 'right';
     transcribeCtx.textBaseline = 'middle';
-    transcribeCtx.fillText(formatNoteName(pitch), padLeft - 8, y + rowHeight / 2);
+    transcribeCtx.fillText(formatTranscribePitchLabel(pitch), padLeft - 8, y + rowHeight / 2);
   }
 
   notes.forEach((note, index) => {
@@ -3510,6 +3569,7 @@ function handleSeekByRatio(ratio) {
   const clamped = Math.max(0, Math.min(1, ratio));
   video.currentTime = clamped * video.duration;
   updateTimeline(true);
+  if (video.paused) drawTranscriptionRoll();
 
   if (zoomLevel > 1) {
     const canvasCssWidth = parseFloat(waveCanvas.style.width || '0') || 0;
@@ -3526,6 +3586,7 @@ function seekPlayheadBySeconds(deltaSeconds) {
   const targetTime = Math.max(0, Math.min(duration, currentTime + deltaSeconds));
   video.currentTime = targetTime;
   updateTimeline(true);
+  if (video.paused) drawTranscriptionRoll();
 
   const ratio = duration > 0 ? targetTime / duration : 0;
   lastDrawnProgress = -1;
@@ -3622,6 +3683,7 @@ function flushScrubSeekFrame() {
   video.currentTime = targetTime;
   updateTimeline(true);
   drawWaveform(targetTime / video.duration);
+  if (video.paused) drawTranscriptionRoll();
 }
 
 function scheduleScrubSeek(targetTime) {
@@ -4133,6 +4195,7 @@ function finishWaveformPointerGesture(event) {
 }
 
 function enforceLoopPlayback() {
+  if (video.paused && !waveformLongPressPreview.active) return;
   if (waveformLongPressPreview.active) {
     const epsilon = Math.max(0.01, 1 / 60);
     if (video.currentTime < waveformLongPressPreview.start) {
@@ -4505,6 +4568,20 @@ if (transcribeViewModeSelect) {
   });
 }
 
+if (transcribeKeyCenterSelect) {
+  transcribeKeyCenterSelect.addEventListener('change', () => {
+    transcribeKeyCenter = normalizeKeyCenter(transcribeKeyCenterSelect.value);
+    const hoveredNote = transcribeResult?.notes?.[transcribeHoverNoteIndex];
+    if (hoveredNote && !transcribeHoverLabel.hidden) {
+      transcribeHoverLabel.textContent = formatTranscribePitchLabel(hoveredNote.pitchMidi);
+    }
+    const previewPitch = transcribePitchPreviewNodes[0]?.pitchMidi;
+    if (previewPitch != null) setStatus(`Pitch preview: ${formatTranscribePitchLabel(previewPitch)}`);
+    drawTranscriptionRoll();
+    scheduleSessionSave();
+  });
+}
+
 if (eqGraphCanvas) {
   eqGraphCanvas.addEventListener('pointerdown', (event) => {
     activeEqBandIndex = null;
@@ -4618,6 +4695,7 @@ video.addEventListener('loadedmetadata', () => {
 video.addEventListener('timeupdate', () => {
   enforceLoopPlayback();
   updateTimeline(false);
+  if (video.paused) drawTranscriptionRoll();
   scheduleSessionSave();
 });
 video.addEventListener('seeking', () => {
@@ -4625,6 +4703,7 @@ video.addEventListener('seeking', () => {
   scrubSeekState.waitingForSeeked = true;
 });
 video.addEventListener('seeked', () => {
+  if (video.paused) drawTranscriptionRoll();
   if (!scrubSeekState.active) return;
   scrubSeekState.waitingForSeeked = false;
   requestScrubVideoFrameFinalize();
@@ -5023,18 +5102,26 @@ if (transcribeViewport && transcribeScrollBar) {
 
 if (transcribeCanvas) {
   transcribeCanvas.addEventListener('pointermove', async (event) => {
+    if (transcribeSeekPointerId === event.pointerId) {
+      seekTranscriptionAtEvent(event);
+      transcribeCanvas.style.cursor = 'ew-resize';
+      return;
+    }
     const { index, note, noteRect } = getTranscribeNoteAtEvent(event);
     transcribeHoverNoteIndex = index;
     updateTranscribeHoverLabel(note, noteRect);
     const axisPitch = getPitchFromTranscribeYAxis(event);
-    transcribeCanvas.style.cursor = note || axisPitch != null ? 'pointer' : 'default';
+    const seekPosition = getTranscribeSeekPosition(event);
+    transcribeCanvas.style.cursor = seekPosition?.inPlot && (seekPosition.onRuler || isTranscribePlayheadHit(seekPosition) || !note)
+      ? 'ew-resize'
+      : note || axisPitch != null ? 'pointer' : 'default';
 
     if (activeTranscribePointerId === event.pointerId && (event.buttons & 1) === 1) {
       const targetPitch = note?.pitchMidi ?? axisPitch;
       const activePitch = transcribePitchPreviewNodes[0]?.pitchMidi ?? null;
       if (targetPitch != null && targetPitch !== activePitch) {
         await startSustainedTranscribedPitch(targetPitch);
-        setStatus(`Pitch preview: ${formatNoteName(targetPitch)}`);
+        setStatus(`Pitch preview: ${formatTranscribePitchLabel(targetPitch)}`);
       }
     }
 
@@ -5044,12 +5131,25 @@ if (transcribeCanvas) {
   transcribeCanvas.addEventListener('pointerleave', () => {
     transcribeHoverNoteIndex = -1;
     updateTranscribeHoverLabel(null, null);
-    transcribeCanvas.style.cursor = 'default';
+    if (transcribeSeekPointerId == null) transcribeCanvas.style.cursor = 'default';
     drawTranscriptionRoll();
   });
 
   transcribeCanvas.addEventListener('pointerdown', async (event) => {
+    if (transcribeSeekPointerId != null) return;
     const { index, note, noteRect } = getTranscribeNoteAtEvent(event);
+    const seekPosition = getTranscribeSeekPosition(event);
+    if (seekPosition?.inPlot && (seekPosition.onRuler || isTranscribePlayheadHit(seekPosition) || !note)) {
+      event.preventDefault();
+      transcribeSeekPointerId = event.pointerId;
+      transcribeHoverNoteIndex = -1;
+      updateTranscribeHoverLabel(null, null);
+      try {
+        transcribeCanvas.setPointerCapture(event.pointerId);
+      } catch (error) {}
+      seekTranscriptionAtEvent(event);
+      return;
+    }
     const axisPitch = getPitchFromTranscribeYAxis(event);
     const targetPitch = note?.pitchMidi ?? axisPitch;
     if (targetPitch == null) return;
@@ -5060,7 +5160,7 @@ if (transcribeCanvas) {
       transcribeCanvas.setPointerCapture(event.pointerId);
     } catch (error) {}
     await startSustainedTranscribedPitch(targetPitch);
-    setStatus(`Pitch preview: ${formatNoteName(targetPitch)}`);
+    setStatus(`Pitch preview: ${formatTranscribePitchLabel(targetPitch)}`);
     drawTranscriptionRoll();
   });
 
@@ -5074,6 +5174,16 @@ if (transcribeCanvas) {
     drawTranscriptionRoll();
   };
 
+  const stopTranscribeSeek = (event) => {
+    if (transcribeSeekPointerId !== event.pointerId) return;
+    transcribeSeekPointerId = null;
+    transcribeCanvas.style.cursor = 'default';
+    setStatus(`Seeked to ${formatTime(video.currentTime)}`);
+    drawTranscriptionRoll();
+  };
+
+  transcribeCanvas.addEventListener('pointerup', stopTranscribeSeek);
+  transcribeCanvas.addEventListener('pointercancel', stopTranscribeSeek);
   transcribeCanvas.addEventListener('pointerup', stopTranscribePointerPreview);
   transcribeCanvas.addEventListener('pointercancel', stopTranscribePointerPreview);
 
